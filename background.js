@@ -260,6 +260,17 @@ chrome.runtime.onMessage.addListener((message, _sender, reply) => {
     })();
     return true;
   }
+  if (message?.type === 'device') {   // 장치에 저장: 전송 탭이 이 브라우저로 받아 다운로드 폴더에 넣는다(서버를 거치지 않는다)
+    (async () => {
+      try {
+        const id = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+        await chrome.storage.session.set({ ['device:' + id]: message.item });
+        await chrome.tabs.create({ url: chrome.runtime.getURL('transfer.html?device=' + id), active: true });
+        reply({ ok: true });
+      } catch (e) { reply({ ok: false, error: e.message }); }
+    })();
+    return true;
+  }
   if (message?.type === 'session') {   // 전송 탭이 서버를 직접 부를 때 쓴다 (fresh: 다시 로그인)
     (async () => {
       try { const s = await settings(); if (message.fresh || !csrf) { csrf = ''; await login(s); } reply({ ok: true, server: s.server, csrf }); }
@@ -329,20 +340,35 @@ async function settings() {
   return s;
 }
 
+/**
+ * 서버로 보내는 요청. 연결 자체가 안 되면(브라우저가 TypeError 로 알린다) 두 번 더 해 본다:
+ * 기기의 광고 차단 · VPN 앱이 첫 연결을 끊고 그다음부터 통과시키는 경우가 있다.
+ */
+async function reach(url, options) {
+  for (let attempt = 1; ; attempt++) {
+    try { return await fetch(url, { ...options, signal: AbortSignal.timeout(options.timeout || 20000) }); }
+    catch (e) {
+      if (!(e instanceof TypeError)) throw e;
+      if (attempt >= 3) throw new TypeError(`서버에 연결하지 못했습니다 (${e.message}). 주소를 확인하고, 광고 차단 · VPN 앱(AdGuard 등)을 쓴다면 서버 주소를 그 앱의 예외에 넣어 보세요.`);
+      await new Promise((r) => setTimeout(r, 700 * attempt));
+    }
+  }
+}
+
 async function login(s) {
-  const r = await fetch(s.server + '/api/login', { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ user: s.user, password: s.password }), signal: AbortSignal.timeout(20000) });
+  const r = await reach(s.server + '/api/login', { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ user: s.user, password: s.password }) });
   const body = await json(r);
   if (!body?.csrf) throw new Error('로그인 응답에 토큰이 없습니다.');
   csrf = body.csrf;
-  const session = await json(await fetch(s.server + '/api/session', { credentials: 'include', signal: AbortSignal.timeout(20000) }));
+  const session = await json(await reach(s.server + '/api/session', { credentials: 'include' }));
   return { ...body, version: session?.version };
 }
 
 async function call(s, path, body, retry = true) {
   if (!csrf) await login(s);
-  const r = await fetch(s.server + path, { method: 'POST', credentials: 'include',
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify(body), signal: AbortSignal.timeout(60000) });
+  const r = await reach(s.server + path, { method: 'POST', credentials: 'include', timeout: 60000,
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify(body) });
   if (r.status === 401 && retry) { csrf = ''; return call(s, path, body, false); }   // 세션 만료: 한 번 다시 로그인
   return json(r);
 }

@@ -50,17 +50,26 @@ $('options').addEventListener('click', (e) => { e.preventDefault(); chrome.runti
   for (const item of list.slice().reverse()) {
     const box = document.createElement('div'); box.className = 'item';
     const host = new URL(item.url).hostname;
-    box.innerHTML = '<div class="name"></div><div class="meta"></div><div class="row"><button class="primary">서버에 저장</button><button>주소 복사</button><button>이 사이트 감지 안 함</button></div><div class="note" role="status"></div>';
+    box.innerHTML = '<div class="name"></div><div class="meta"></div><div class="row"><button class="primary">서버에 저장</button><button>장치에 저장</button><button>서버 + 장치에 저장</button><button>주소 복사</button><button>이 사이트 감지 안 함</button></div><div class="note" role="status"></div>';
     box.querySelector('.name').textContent = item.kind === 'hls' ? (item.title || item.name) : (item.name || item.title);
     box.querySelector('.meta').textContent = [item.kind === 'hls' ? (item.key ? item.type + ' · ' : '') + 'HLS(조각을 모아 mp4로 저장)' : (item.type || '파일'), size(item.size), host].filter(Boolean).join(' · ');
-    const [save, copy, block] = box.querySelectorAll('button'); const note = box.querySelector('.note');
+    const [save, here, both, copy, block] = box.querySelectorAll('button'); const note = box.querySelector('.note');
     const say = (text, bad) => { note.textContent = text; note.className = 'note ' + (bad ? 'bad' : 'ok'); };
-    save.addEventListener('click', async () => {
-      save.disabled = true; say('서버에 보내는 중…');
+    const toServer = async () => {
+      save.disabled = both.disabled = true; say('서버에 보내는 중…');
       const result = await chrome.runtime.sendMessage({ type: 'save', item });
-      if (result?.ok) say('등록했습니다. 서버가 받지 못하면 브라우저가 대신 받아 올립니다.');
-      else { say('등록 실패: ' + (result?.error || '응답 없음'), true); save.disabled = false; }
-    });
+      if (result?.ok) { say('등록했습니다. 서버가 받지 못하면 브라우저가 대신 받아 올립니다.'); return true; }
+      say('등록 실패: ' + (result?.error || '응답 없음'), true); save.disabled = both.disabled = false; return false;
+    };
+    // 장치 저장은 새 탭이 맡는다: 팝업은 다른 곳을 누르면 닫혀 버린다.
+    const toDevice = async () => {
+      const result = await chrome.runtime.sendMessage({ type: 'device', item });
+      if (!result?.ok) say('장치 저장을 시작하지 못했습니다: ' + (result?.error || '응답 없음'), true);
+      return !!result?.ok;
+    };
+    save.addEventListener('click', toServer);
+    here.addEventListener('click', toDevice);
+    both.addEventListener('click', async () => { if (await toServer()) await toDevice(); });
     copy.addEventListener('click', async () => { await navigator.clipboard.writeText(item.url); say('주소를 복사했습니다.'); });
     block.addEventListener('click', async () => {
       const site = new URL(item.page || item.url).hostname.replace(/^www\./, '');
