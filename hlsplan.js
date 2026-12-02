@@ -6,6 +6,16 @@ function attribute(line, name) {
   return found ? (found[2] !== undefined ? found[2] : found[1]) : '';
 }
 
+/**
+ * 재생 목록 안의 주소 → 받을 주소. 재생 목록 주소에 붙은 인증 값(?…)은 같은 서버의 조각 · 키에도 있어야 받아진다(네이버 등):
+ * 목록에 이름만 적힌 주소에는 재생 목록의 값을 그대로 붙인다. 자기 값이 있거나 다른 서버의 주소는 그대로 둔다.
+ */
+function resolve(uri, base) {
+  const url = new URL(uri, base), from = new URL(base);
+  if (!url.search && from.search && url.origin === from.origin) url.search = from.search;
+  return url.href;
+}
+
 /** 마스터 재생 목록이면 가장 좋은 화질의 영상 목록과, 따로 있는 소리 목록의 주소. 마스터가 아니면 null. */
 function pickVariant(text, base) {
   const lines = text.split(/\r?\n/).map((l) => l.trim());
@@ -16,13 +26,13 @@ function pickVariant(text, base) {
     const uri = lines.slice(index + 1).find((l) => l && !l.startsWith('#'));
     if (!uri) return;
     const size = attribute(line, 'RESOLUTION').match(/^(\d+)x(\d+)$/);
-    variants.push({ url: new URL(uri, base).href, pixels: size ? size[1] * size[2] : 0, bandwidth: Number(attribute(line, 'BANDWIDTH')) || 0, audio: attribute(line, 'AUDIO') });
+    variants.push({ url: resolve(uri, base), pixels: size ? size[1] * size[2] : 0, bandwidth: Number(attribute(line, 'BANDWIDTH')) || 0, audio: attribute(line, 'AUDIO') });
   });
   if (!variants.length) return null;
   const best = variants.reduce((a, b) => (b.pixels > a.pixels || (b.pixels === a.pixels && b.bandwidth > a.bandwidth) ? b : a));
   const tracks = lines.filter((l) => l.startsWith('#EXT-X-MEDIA:') && attribute(l, 'TYPE') === 'AUDIO' && attribute(l, 'GROUP-ID') === best.audio && attribute(l, 'URI'));
   const track = best.audio ? (tracks.find((l) => attribute(l, 'DEFAULT') === 'YES') || tracks[0]) : null;
-  return { video: best.url, audio: track ? new URL(attribute(track, 'URI'), base).href : null };
+  return { video: best.url, audio: track ? resolve(attribute(track, 'URI'), base) : null };
 }
 
 /** 조각 재생 목록 하나 → { playlist: 파일 이름만 가리키게 고친 글, files: [{name, url}] }. prefix: 'v'(영상) 또는 'a'(소리). */
@@ -35,7 +45,7 @@ function planMedia(text, base, prefix) {
   const fragmented = lines.some((l) => l.startsWith('#EXT-X-MAP:'));
   const names = new Map(); const files = []; const count = { s: 0, i: 0, k: 0 };
   const local = (uri, role, ext) => {
-    const url = new URL(uri, base).href;
+    const url = resolve(uri, base);
     if (!/^https?:/.test(url)) throw new Error('재생 목록에 받을 수 없는 주소가 있습니다.');
     if (!names.has(url)) { names.set(url, `${prefix}${role}${count[role]++}.${ext}`); files.push({ name: names.get(url), url }); }
     return names.get(url);   // 같은 주소(바이트 범위 조각)는 한 번만 받는다

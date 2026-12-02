@@ -48,6 +48,10 @@ test('media playlist becomes local file names only', () => {
   assert.deepEqual(ranged.files.map((f) => f.name), ['ai0.mp4', 'as0.m4s'], 'one address, fetched once');
   assert.throws(() => planMedia('#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://x"\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST', 'https://cdn.x/a.m3u8', 'v'), /DRM/);
   assert.throws(() => planMedia('#EXTM3U\n#EXTINF:4,\na.ts', 'https://cdn.x/a.m3u8', 'v'), /생방송/);
+  // 재생 목록 주소의 인증 값: 이름만 적힌 같은 서버의 조각에 붙는다. 자기 값이 있는 조각과 다른 서버의 주소는 그대로.
+  const signed = planMedia('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="https://keys.x/k"\n#EXTINF:4,\nid-000000.ts\n#EXTINF:4,\nid-000001.ts?own=1\n#EXT-X-ENDLIST', 'https://b01-kr-naver-vod.pstatic.net/a/hls/id.m3u8?_lsu_sa_=abc', 'v');
+  assert.deepEqual(signed.files.map((f) => f.url), ['https://keys.x/k', 'https://b01-kr-naver-vod.pstatic.net/a/hls/id-000000.ts?_lsu_sa_=abc', 'https://b01-kr-naver-vod.pstatic.net/a/hls/id-000001.ts?own=1']);
+  assert.equal(pickVariant('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n720/list.m3u8', 'https://cdn.x/m.m3u8?t=9').video, 'https://cdn.x/720/list.m3u8?t=9');
 });
 
 test('naver player: the playback document gives the highest quality, whatever it is called', () => {
