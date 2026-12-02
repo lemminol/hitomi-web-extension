@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { classify, keepHeaders, hostBlocked, naverPlayback, pickNaver, naverSegmentList } = require('../detect.js');
+const { classify, keepHeaders, hostBlocked, naverPlayback, pickNaver, naverSegmentList, scanResources } = require('../detect.js');
 const { pickVariant, planMedia } = require('../hlsplan.js');
 
 const response = (url, headers, statusCode = 200) => ({ url, statusCode, responseHeaders: Object.entries(headers).map(([name, value]) => ({ name, value })) });
@@ -83,4 +83,15 @@ test('naver player: a playing segment gives the playlist of that quality', () =>
   assert.equal(naverSegmentList(piece.replace('000017', '000000')).url, naverSegmentList(piece).url, 'every segment of one quality gives the same list');
   for (const other of [piece.replace('?_lsu_sa_=TOKEN', ''), piece.replace('b01-kr-naver-vod.pstatic.net', 'cdn.example'), piece.replace('naver-vod.pstatic.net', 'naver-vod.pstatic.net.evil.example'),
     piece.replace('https:', 'http:'), piece.replace('/hls/', '/pd/'), piece.replace('.ts', '.mp4'), 'not a url']) assert.equal(naverSegmentList(other), null, other);
+});
+
+test('what a page loaded: the quality playing now, the playback document, other media', () => {
+  const seg = (id, n) => `https://b01-kr-naver-vod.pstatic.net/cafe/hls/${id}-00000${n}.ts?_lsu_sa_=T`;
+  const low = 'e8f4bc17-ee0b-11f1-b58f-a0369ffdad7c', high = 'f65ff262-ee0b-11f1-a791-80615f0bce9c';
+  const found = scanResources(['https://ca-fe.pstatic.net/app.js', 'https://apis.naver.com/neonplayer/vodplay/v3/playback/2563A579?key=K', seg(low, 0), seg(low, 1), seg(high, 2), seg(high, 3),
+    'https://cdn.x/ad/intro.mp4?x=1', 'https://cdn.x/ad/intro.mp4?x=1', 'https://cdn.x/live/master.m3u8', 'https://cdn.x/pic.jpg', 'javascript:void(0)//a.mp4', null]);
+  assert.equal(found.playing.id, high, 'the quality switched to last');
+  assert.equal(found.playback, 'https://apis.naver.com/neonplayer/vodplay/v3/playback/2563A579?key=K');
+  assert.deepEqual(found.media, [{ kind: 'file', url: 'https://cdn.x/ad/intro.mp4?x=1', name: 'intro.mp4' }, { kind: 'hls', url: 'https://cdn.x/live/master.m3u8', name: 'master.m3u8' }]);
+  assert.deepEqual(scanResources([]), { playing: null, playback: '', media: [] });
 });

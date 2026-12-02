@@ -6,14 +6,46 @@ $('options').addEventListener('click', (e) => { e.preventDefault(); chrome.runti
 
 (async () => {
   const { detect, server, blocked = [] } = await chrome.storage.local.get(['detect', 'server', 'blocked']);
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  // ?tab= 은 팝업을 탭으로 열어 볼 때(시험) 대상 탭을 정한다.
+  const forced = Number(new URLSearchParams(location.search).get('tab'));
+  const [tab] = forced ? [await chrome.tabs.get(forced)] : await chrome.tabs.query({ active: true, currentWindow: true });
   const key = 'tab:' + tab?.id;
-  const list = tab ? ((await chrome.storage.session.get(key))[key] || []) : [];
+  let list = tab ? ((await chrome.storage.session.get(key))[key] || []) : [];
   if (!server) return empty('먼저 설정에서 서버 주소와 계정을 넣으세요.');
   if (!detect) return empty("영상 감지가 꺼져 있습니다. 설정에서 '영상 감지 사용'을 켜면 페이지의 영상이 여기에 모입니다.");
+  const allSites = await chrome.permissions.contains({ origins: ['*://*/*'] }).catch(() => false);
+  const seen = tab ? ((await chrome.storage.session.get('seen:' + tab.id))['seen:' + tab.id] || 0) : 0;
+  // 요청을 지켜보지 못하는 브라우저(휴대폰)나 권한이 없는 때: 페이지에게 지금까지 불러온 주소를 직접 묻는다. 아이콘을 누른 탭이라 권한 없이 된다.
+  let asked = '';
+  if (tab && /^https?:/.test(tab.url || '') && !list.some((item) => String(item.key || '').startsWith('naver:'))) {
+    try {
+      const frames = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: () => {
+        const names = performance.getEntriesByType('resource').map((e) => e.name);
+        try { performance.setResourceTimingBufferSize(3000); } catch { /* 늘리지 못해도 그대로 */ }   // 조각이 목록에서 밀려나지 않게
+        return names.slice(-1500);
+      } });
+      const found = scanResources(frames.flatMap((f) => f.result || []));
+      const origin = new URL(tab.url).origin, title = (tab.title || '영상').replace(/\s*[:|-]\s*네이버\s*(카페|블로그|TV)\s*$/, '').replace(/[\\/:*?"<>|]/g, ' ').trim().slice(0, 120) || '영상';
+      const headers = { Referer: origin + '/', Origin: origin, 'User-Agent': navigator.userAgent };
+      if (found.playback && allSites) {   // 최고 화질: 재생 정보를 받을 권한이 있을 때만
+        await chrome.runtime.sendMessage({ type: 'naver', tabId: tab.id, url: found.playback, page: tab.url });
+        list = (await chrome.storage.session.get(key))[key] || [];
+      }
+      if (found.playing && !list.some((item) => String(item.key || '').startsWith('naver')))
+        list.push({ kind: 'hls', name: title + '.mp4', size: 0, type: '네이버 · 재생 중인 화질', url: found.playing.url, headers, page: tab.url, title, at: Date.now(), key: 'naver-playing:' + found.playing.id });
+      if (!seen) for (const m of found.media) if (!list.some((item) => item.url === m.url)) list.push({ ...m, size: 0, type: '페이지에서 찾음', headers, page: tab.url, title, at: Date.now() });
+      asked = '페이지에서 찾음 ' + (found.playing ? '네이버 조각 있음' : found.playback ? '네이버 재생 정보만 있음(영상을 재생한 채 몇 초 뒤 다시 열어 보세요)' : '없음');
+    } catch (e) { asked = '페이지에 물어보지 못함(' + (e?.message || e).slice(0, 80) + ')'; }
+  }
   const why = tab ? (await chrome.storage.session.get('note:' + tab.id))['note:' + tab.id] : '';
-  if (why) { $('why').hidden = false; $('why').textContent = why; }
-  if (!list.length) return empty('이 탭에서 감지한 영상이 없습니다. 영상을 재생한 뒤 다시 열어 보세요.' + (why ? '' : ' (확장 ' + chrome.runtime.getManifest().version + ')'));
+  $('why').hidden = false;
+  $('why').textContent = (why ? why + '\n' : '') + `확장 ${chrome.runtime.getManifest().version} · 사이트 권한 ${allSites ? '있음' : '없음'} · 이 탭에서 본 요청 ${seen}개` + (asked ? ' · ' + asked : '');
+  if (!allSites) {
+    const grant = document.createElement('button'); grant.textContent = '모든 사이트 접근 권한 허용'; grant.style.cssText = 'display:block;margin-top:8px';
+    grant.addEventListener('click', async () => { if (await chrome.permissions.request({ origins: ['*://*/*'] })) location.reload(); });
+    $('why').append(grant);
+  }
+  if (!list.length) return empty('이 탭에서 감지한 영상이 없습니다. 영상을 재생한 뒤 다시 열어 보세요.');
   $('count').textContent = list.length + '개';
   for (const item of list.slice().reverse()) {
     const box = document.createElement('div'); box.className = 'item';

@@ -114,4 +114,26 @@ function naverSegmentList(url) {
   return { id: m[2], url: u.origin + m[1] + m[2] + '.m3u8' + u.search };
 }
 
-if (typeof module !== 'undefined') module.exports = { classify, keepHeaders, hostBlocked, naverPlayback, pickNaver, naverSegmentList };
+/**
+ * 페이지가 불러온 주소 목록(Resource Timing)에서 받을 만한 것: 요청을 지켜볼 수 없는 브라우저(휴대폰)에서 쓴다.
+ * {playing: 가장 최근에 받은 네이버 조각의 재생 목록 {id, url} | null, playback: 네이버 재생 정보 주소 | '', media: 그 밖의 재생 목록 · 영상 파일 [{kind, url, name}]}
+ */
+function scanResources(names) {
+  let playing = null, playback = '';
+  const media = [], seen = new Set();
+  for (const name of names || []) {
+    if (typeof name !== 'string') continue;
+    const piece = naverSegmentList(name);
+    if (piece) { playing = piece; continue; }   // 뒤에 나온 것이 지금 재생 중인 화질
+    if (naverPlayback(name)) { playback = name; continue; }
+    let u; try { u = new URL(name); } catch { continue; }
+    const ext = ((u.pathname.match(/\.([a-z0-9]{2,4})$/i) || [])[1] || '').toLowerCase();
+    if (!/^https?:$/.test(u.protocol) || !['m3u8', 'mp4', 'webm'].includes(ext) || seen.has(name)) continue;
+    seen.add(name);
+    let last = u.pathname.split('/').pop(); try { last = decodeURIComponent(last); } catch { /* 그대로 */ }
+    media.push({ kind: ext === 'm3u8' ? 'hls' : 'file', url: name, name: last.slice(0, 200) });
+  }
+  return { playing, playback, media: media.slice(-10) };
+}
+
+if (typeof module !== 'undefined') module.exports = { classify, keepHeaders, hostBlocked, naverPlayback, pickNaver, naverSegmentList, scanResources };

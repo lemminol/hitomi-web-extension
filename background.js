@@ -91,8 +91,17 @@ chrome.webRequest.onBeforeSendHeaders.addListener((d) => {
 chrome.webRequest.onErrorOccurred.addListener((d) => requestHeaders.delete(d.requestId), WATCHED);
 chrome.webRequest.onCompleted.addListener((d) => requestHeaders.delete(d.requestId), WATCHED);
 
+// 이 탭에서 본 응답 수: 팝업이 "브라우저가 요청을 알려 주고 있는지"를 보여 주는 데 쓴다(휴대폰 브라우저는 알려 주지 않는 것이 있다).
+const seenCount = new Map(); let seenTimer = null;
+function countSeen(tabId) {
+  seenCount.set(tabId, (seenCount.get(tabId) || 0) + 1);
+  if (seenTimer) return;
+  seenTimer = setTimeout(() => { seenTimer = null; const all = {}; for (const [id, n] of seenCount) all['seen:' + id] = n; chrome.storage.session.set(all).catch(() => {}); }, 1000);
+}
+
 chrome.webRequest.onResponseStarted.addListener(async (d) => {
   if (d.tabId < 0) return;
+  countSeen(d.tabId);
   const sent = requestHeaders.get(d.requestId);   // 기다리기 전에 꺼낸다: 응답이 끝나면 지워진다
   const settings = await detection();
   if (!settings.on) return;
@@ -181,7 +190,7 @@ function badge(tabId, count) {
   chrome.action.setBadgeText({ tabId, text: count ? String(count) : '' }).catch(() => {});
   chrome.action.setBadgeBackgroundColor({ tabId, color: '#087cf0' }).catch(() => {});
 }
-function forgetTab(tabId) { writing = writing.then(() => chrome.storage.session.remove(['tab:' + tabId, 'note:' + tabId])).catch(() => {}); badge(tabId, 0); }
+function forgetTab(tabId) { seenCount.delete(tabId); writing = writing.then(() => chrome.storage.session.remove(['tab:' + tabId, 'note:' + tabId, 'seen:' + tabId])).catch(() => {}); badge(tabId, 0); }
 // 탭이 다른 페이지로 가거나 닫히면 그 탭의 목록을 비운다.
 chrome.webRequest.onBeforeRequest.addListener((d) => { if (d.tabId >= 0) forgetTab(d.tabId); }, { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] });
 chrome.tabs.onRemoved.addListener(forgetTab);
@@ -233,6 +242,17 @@ async function status(s, id, retry = true) {
 
 // 설정 페이지: '연결 확인'과 '쿠키 등록' · 팝업: 저장 · 전송 탭: 로그인 토큰
 chrome.runtime.onMessage.addListener((message, _sender, reply) => {
+  if (message?.type === 'naver') {   // 팝업이 페이지의 주소 목록에서 찾은 재생 정보 주소: 최고 화질을 골라 목록에 올린다
+    (async () => {
+      try {
+        if (!naverPlayback(message.url) || !Number.isInteger(message.tabId)) throw new Error('주소를 확인하세요.');
+        const origin = new URL(message.page).origin;
+        await naverVideo({ tabId: message.tabId, url: message.url }, [{ name: 'Referer', value: origin + '/' }, { name: 'Origin', value: origin }], await detection());
+        reply({ ok: true });
+      } catch (e) { reply({ ok: false, error: e.message }); }
+    })();
+    return true;
+  }
   if (message?.type === 'save') {
     (async () => {
       try { reply({ ok: true, id: await saveMedia(message.item) }); }
