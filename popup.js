@@ -11,7 +11,9 @@ $('options').addEventListener('click', (e) => { e.preventDefault(); chrome.runti
   const list = tab ? ((await chrome.storage.session.get(key))[key] || []) : [];
   if (!server) return empty('먼저 설정에서 서버 주소와 계정을 넣으세요.');
   if (!detect) return empty("영상 감지가 꺼져 있습니다. 설정에서 '영상 감지 사용'을 켜면 페이지의 영상이 여기에 모입니다.");
-  if (!list.length) return empty('이 탭에서 감지한 영상이 없습니다. 영상을 재생한 뒤 다시 열어 보세요.');
+  const why = tab ? (await chrome.storage.session.get('note:' + tab.id))['note:' + tab.id] : '';
+  if (why) { $('why').hidden = false; $('why').textContent = why; }
+  if (!list.length) return empty('이 탭에서 감지한 영상이 없습니다. 영상을 재생한 뒤 다시 열어 보세요.' + (why ? '' : ' (확장 ' + chrome.runtime.getManifest().version + ')'));
   $('count').textContent = list.length + '개';
   for (const item of list.slice().reverse()) {
     const box = document.createElement('div'); box.className = 'item';

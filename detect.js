@@ -103,4 +103,15 @@ function pickNaver(text) {
   return best && { ...best, seconds };
 }
 
-if (typeof module !== 'undefined') module.exports = { classify, keepHeaders, hostBlocked, naverPlayback, pickNaver };
+/**
+ * 네이버 영상 서버의 조각 주소(…/hls/<번호>-000012.ts?인증값) → 그 화질의 재생 목록 {id, url}, 아니면 null.
+ * 재생 목록은 조각과 같은 인증 값을 쓴다. 재생 정보를 다시 받지 못한 브라우저에서도 지켜본 요청만으로 재생 중인 화질을 받을 수 있다.
+ */
+function naverSegmentList(url) {
+  let u; try { u = new URL(url); } catch { return null; }
+  const m = u.pathname.match(/^(.*\/hls\/)([0-9a-f-]{20,})-\d{6}\.ts$/i);
+  if (u.protocol !== 'https:' || !/(^|[.-])naver-vod\.(pstatic\.net|akamaized\.net)$/.test(u.hostname) || !m || !u.searchParams.get('_lsu_sa_')) return null;
+  return { id: m[2], url: u.origin + m[1] + m[2] + '.m3u8' + u.search };
+}
+
+if (typeof module !== 'undefined') module.exports = { classify, keepHeaders, hostBlocked, naverPlayback, pickNaver, naverSegmentList };

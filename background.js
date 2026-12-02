@@ -96,7 +96,9 @@ chrome.webRequest.onResponseStarted.addListener(async (d) => {
   const sent = requestHeaders.get(d.requestId);   // 기다리기 전에 꺼낸다: 응답이 끝나면 지워진다
   const settings = await detection();
   if (!settings.on) return;
-  if (naverPlayback(d.url) && d.statusCode === 200) { naverVideo(d, sent, settings).catch(() => {}); return; }
+  if (naverPlayback(d.url) && d.statusCode === 200) { naverVideo(d, sent, settings).catch((e) => tell(d.tabId, '네이버 재생 정보를 읽는 중 오류: ' + (e?.message || e))); return; }
+  const piece = naverSegmentList(d.url);
+  if (piece && d.statusCode >= 200 && d.statusCode < 300) { naverPlaying(d, piece, sent, settings).catch(() => {}); return; }
   const found = classify(d, settings.minBytes);
   if (!found || hostBlocked(d.url, settings.blocked) || hostBlocked(d.initiator || d.documentUrl || d.originUrl || '', settings.blocked)) return;
   let tab = null;
@@ -117,21 +119,47 @@ async function naverVideo(d, sent, settings) {
   const find = (name) => (sent || []).find((h) => h.name.toLowerCase() === name)?.value;
   const requestHeaders = [['Referer', find('referer') || tab.url], ['Origin', find('origin')], ['Cookie', find('cookie')]]
     .filter(([, value]) => value).map(([header, value]) => ({ header, operation: 'set', value }));
-  let text = '';
+  let text = '', why = '';
   try {
+    // 헤더 규칙을 못 걸어도(브라우저가 거절) 요청은 해 본다: 쿠키는 credentials 로도 간다.
     if (requestHeaders.length) await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [NAVER_RULE], addRules: [{ id: NAVER_RULE, priority: 1,
-      action: { type: 'modifyHeaders', requestHeaders }, condition: { urlFilter: '|' + d.url.split('?')[0], resourceTypes: ['xmlhttprequest'] } }] });
+      action: { type: 'modifyHeaders', requestHeaders }, condition: { urlFilter: '|' + d.url.split('?')[0], resourceTypes: ['xmlhttprequest'] } }] }).catch((e) => { why = '헤더 규칙 실패(' + (e?.message || e) + ') · '; });
     const r = await fetch(d.url, { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(15000) });
-    if (r.ok) text = await r.text();
-  } finally { await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [NAVER_RULE] }).catch(() => {}); }
+    if (r.ok) text = await r.text(); else why += 'HTTP ' + r.status;
+  } catch (e) { why += e?.name === 'TimeoutError' ? '시간 초과' : '연결 실패(' + (e?.message || e) + ')'; }
+  finally { await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [NAVER_RULE] }).catch(() => {}); }
   const best = pickNaver(text);
-  if (!best) return;
+  // 실패는 팝업에 남긴다: 이때는 재생 중인 화질(naverPlaying)만 목록에 오른다.
+  if (!best) { await tell(d.tabId, '네이버 재생 정보를 다시 받지 못해 최고 화질을 고르지 못했습니다 · ' + (text ? '응답에 영상 주소가 없음 (' + text.length + '자)' : why || '빈 응답') + '. 재생 중인 화질만 목록에 오릅니다.'); return; }
+  await tell(d.tabId, '');
   const title = (tab.title || '네이버 영상').replace(/\s*[:|-]\s*네이버\s*(카페|블로그|TV)\s*$/, '').replace(/[\\/:*?"<>|]/g, ' ').trim().slice(0, 120) || '네이버 영상';
   const length = best.seconds ? ` · ${Math.floor(best.seconds / 60)}분 ${best.seconds % 60}초` : '';
   // 영상 서버는 쿠키 없이 주소의 인증 값으로 준다: 네이버 로그인 쿠키는 서버로 보내지 않는다.
   const headers = keepHeaders((sent || []).filter((h) => h.name.toLowerCase() !== 'cookie'));
   await remember(d.tabId, { kind: best.kind, name: `${title} ${best.height}p.mp4`, size: 0, type: `네이버 ${best.height}p${length}`, url: best.url, headers,
     page: tab.url || '', title: `${title} ${best.height}p`, at: Date.now(), key: 'naver:' + new URL(d.url).pathname.split('/').pop() });
+}
+
+/** 재생 중인 조각에서 만든 재생 목록. 최고 화질(naverVideo)이 이미 올라 있으면 올리지 않는다. 화질마다 한 번만. */
+const playingSeen = new Set();
+async function naverPlaying(d, piece, sent, settings) {
+  const mark = d.tabId + ':' + piece.id;
+  if (playingSeen.has(mark)) return;
+  playingSeen.add(mark); if (playingSeen.size > 500) playingSeen.delete(playingSeen.values().next().value);
+  let tab = null;
+  try { tab = await chrome.tabs.get(d.tabId); } catch { return; }
+  if (hostBlocked(tab.url || '', settings.blocked)) return;
+  const key = 'tab:' + d.tabId;
+  if (((await chrome.storage.session.get(key))[key] || []).some((old) => String(old.key || '').startsWith('naver:'))) return;
+  const title = (tab.title || '네이버 영상').replace(/\s*[:|-]\s*네이버\s*(카페|블로그|TV)\s*$/, '').replace(/[\\/:*?"<>|]/g, ' ').trim().slice(0, 120) || '네이버 영상';
+  await remember(d.tabId, { kind: 'hls', name: `${title}.mp4`, size: 0, type: '네이버 · 재생 중인 화질', url: piece.url, headers: keepHeaders((sent || []).filter((h) => h.name.toLowerCase() !== 'cookie')),
+    page: tab.url || '', title, at: Date.now(), key: 'naver-playing:' + piece.id });
+}
+
+/** 팝업 아래에 보여 줄 한 줄(왜 안 잡혔는지). 빈 글이면 지운다. */
+function tell(tabId, text) {
+  const key = 'note:' + tabId;
+  return (text ? chrome.storage.session.set({ [key]: text }) : chrome.storage.session.remove(key)).catch(() => {});
 }
 
 // 탭 목록은 세션 저장소에 둔다: 서비스 워커가 잠들었다 깨어도 남고, 브라우저를 닫으면 사라진다.
@@ -142,6 +170,7 @@ function remember(tabId, item) {
     let list = (await chrome.storage.session.get(key))[key] || [];
     if (list.some((old) => old.url === item.url)) return;
     if (item.key) list = list.filter((old) => old.key !== item.key);   // 같은 영상을 다시 재생하면 새 주소(새 인증 값)로 바꾼다
+    if (String(item.key || '').startsWith('naver:')) list = list.filter((old) => !String(old.key || '').startsWith('naver-playing:'));   // 최고 화질이 잡히면 '재생 중인 화질'은 뺀다
     list.push(item);
     await chrome.storage.session.set({ [key]: list.slice(-PER_TAB) });
     badge(tabId, Math.min(list.length, PER_TAB));
@@ -152,7 +181,7 @@ function badge(tabId, count) {
   chrome.action.setBadgeText({ tabId, text: count ? String(count) : '' }).catch(() => {});
   chrome.action.setBadgeBackgroundColor({ tabId, color: '#087cf0' }).catch(() => {});
 }
-function forgetTab(tabId) { writing = writing.then(() => chrome.storage.session.remove('tab:' + tabId)).catch(() => {}); badge(tabId, 0); }
+function forgetTab(tabId) { writing = writing.then(() => chrome.storage.session.remove(['tab:' + tabId, 'note:' + tabId])).catch(() => {}); badge(tabId, 0); }
 // 탭이 다른 페이지로 가거나 닫히면 그 탭의 목록을 비운다.
 chrome.webRequest.onBeforeRequest.addListener((d) => { if (d.tabId >= 0) forgetTab(d.tabId); }, { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] });
 chrome.tabs.onRemoved.addListener(forgetTab);

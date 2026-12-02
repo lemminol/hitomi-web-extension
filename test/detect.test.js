@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { classify, keepHeaders, hostBlocked, naverPlayback, pickNaver } = require('../detect.js');
+const { classify, keepHeaders, hostBlocked, naverPlayback, pickNaver, naverSegmentList } = require('../detect.js');
 const { pickVariant, planMedia } = require('../hlsplan.js');
 
 const response = (url, headers, statusCode = 200) => ({ url, statusCode, responseHeaders: Object.entries(headers).map(([name, value]) => ({ name, value })) });
@@ -74,4 +74,13 @@ test('naver player: the playback document gives the highest quality, whatever it
     { width: 1920, height: 1080, bandwidth: 2, baseURL: [{ value: 'https://v.pstatic.net/b.mp4?t=1' }], otherAttributes: { m3u: 'https://v.pstatic.net/b.m3u8' } }] }] }] });
   assert.deepEqual([pickNaver(json).height, pickNaver(json).url], [1080, 'https://v.pstatic.net/b.mp4?t=1']);
   for (const junk of ['', '<html>로그인</html>', '{"error":1}', '{broken', doc('', ''), doc(rep('x', 1280, 720, 1, '<BaseURL>javascript:alert(1)//.mp4</BaseURL>'), '')]) assert.equal(pickNaver(junk), null);
+});
+
+test('naver player: a playing segment gives the playlist of that quality', () => {
+  const piece = 'https://b01-kr-naver-vod.pstatic.net/cafe/a/read/v2/VOD_ALPHA/cafe_2026_12_02_3040/hls/f65ff262-ee0b-11f1-a791-80615f0bce9c-000017.ts?_lsu_sa_=TOKEN';
+  assert.deepEqual(naverSegmentList(piece), { id: 'f65ff262-ee0b-11f1-a791-80615f0bce9c',
+    url: 'https://b01-kr-naver-vod.pstatic.net/cafe/a/read/v2/VOD_ALPHA/cafe_2026_12_02_3040/hls/f65ff262-ee0b-11f1-a791-80615f0bce9c.m3u8?_lsu_sa_=TOKEN' });
+  assert.equal(naverSegmentList(piece.replace('000017', '000000')).url, naverSegmentList(piece).url, 'every segment of one quality gives the same list');
+  for (const other of [piece.replace('?_lsu_sa_=TOKEN', ''), piece.replace('b01-kr-naver-vod.pstatic.net', 'cdn.example'), piece.replace('naver-vod.pstatic.net', 'naver-vod.pstatic.net.evil.example'),
+    piece.replace('https:', 'http:'), piece.replace('/hls/', '/pd/'), piece.replace('.ts', '.mp4'), 'not a url']) assert.equal(naverSegmentList(other), null, other);
 });
