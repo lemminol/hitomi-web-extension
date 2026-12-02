@@ -56,4 +56,51 @@ function hostBlocked(url, blocked) {
   return (blocked || []).some((b) => host === b || host.endsWith('.' + b));
 }
 
-if (typeof module !== 'undefined') module.exports = { classify, keepHeaders, hostBlocked };
+// ---- 네이버 플레이어 (카페 · 블로그 · 네이버 TV) ----
+// 이 플레이어는 재생 목록(.m3u8)을 받지 않는다: 재생 정보 문서 하나에 화질별 mp4 · HLS 주소가 들어 있고, 곧바로 .ts 조각을 받는다.
+// 그래서 위의 판별로는 아무것도 잡히지 않는다. 재생 정보 요청을 알아보고, 그 문서에서 가장 높은 화질을 고른다.
+function naverPlayback(url) {
+  try { const u = new URL(url); return u.hostname === 'apis.naver.com' && /^\/neonplayer\/vodplay\/v\d+\/playback\/[0-9A-Za-z]+$/.test(u.pathname); } catch { return false; }
+}
+
+const unescapeXml = (s) => s.replace(/&(amp|lt|gt|quot|apos|#39);/g, (_, n) => ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", '#39': "'" })[n]);
+const xmlAttr = (tag, name) => { const m = tag.match(new RegExp('[\\s:]' + name + '="([^"]*)"')); return m ? unescapeXml(m[1]) : ''; };
+const better = (a, b) => !b || a.height > b.height || (a.height === b.height && (a.bandwidth > b.bandwidth || (a.bandwidth === b.bandwidth && a.kind === 'file' && b.kind !== 'file')));
+
+/**
+ * 재생 정보 문서(XML MPD, 또는 같은 내용의 JSON)에서 가장 높은 화질 하나: {kind: 'file'|'hls', url, height, width, bandwidth, seconds} 또는 null.
+ * 화질 이름을 정해 두지 않고 세로 크기로 고르므로 1080p · 4K 가 생기면 그대로 그것이 뽑힌다. 같은 화질이면 통짜 mp4 를 HLS 보다 앞세운다.
+ */
+function pickNaver(text) {
+  let best = null, seconds = 0;
+  const offer = (o) => { if (/^https:\/\//.test(o.url) && better(o, best)) best = o; };
+  const trimmed = String(text || '').trim();
+  if (trimmed.startsWith('{')) {
+    // shortcut: JSON 모양(v1 · v2 로 알려진 것)은 실제 응답으로 확인하지 못했다. 안 잡히면 그 응답을 보고 고친다.
+    let data; try { data = JSON.parse(trimmed); } catch { return null; }
+    const walk = (node) => {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node)) { node.forEach(walk); return; }
+      const size = { height: Number(node.height) || 0, width: Number(node.width) || 0, bandwidth: Number(node.bandwidth) || 0 };
+      if (size.height) {
+        for (const base of [].concat(node.baseURL || node.BaseURL || [])) { const url = typeof base === 'string' ? base : base && base.value; if (/\.mp4(\?|$)/.test(url || '')) offer({ kind: 'file', url, ...size }); }
+        const list = (node.otherAttributes && node.otherAttributes.m3u) || node.m3u; if (typeof list === 'string') offer({ kind: 'hls', url: list, ...size });
+      }
+      Object.values(node).forEach(walk);
+    };
+    walk(data);
+  } else {
+    const duration = trimmed.match(/mediaPresentationDuration="PT(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?"/);
+    if (duration) seconds = Math.round((Number(duration[1]) || 0) * 3600 + (Number(duration[2]) || 0) * 60 + (Number(duration[3]) || 0));
+    for (const m of trimmed.matchAll(/<Representation\b([^>]*)>([\s\S]*?)<\/Representation>/g)) {
+      const tag = ' ' + m[1], size = { height: Number(xmlAttr(tag, 'height')) || 0, width: Number(xmlAttr(tag, 'width')) || 0, bandwidth: Number(xmlAttr(tag, 'bandwidth')) || 0 };
+      if (!size.height) continue;
+      const base = (m[2].match(/<BaseURL>([^<]+)<\/BaseURL>/) || [])[1], list = xmlAttr(tag, 'm3u');
+      if (base && /\.mp4(\?|$)/.test(unescapeXml(base.trim()))) offer({ kind: 'file', url: unescapeXml(base.trim()), ...size });
+      if (list) offer({ kind: 'hls', url: list, ...size });
+    }
+  }
+  return best && { ...best, seconds };
+}
+
+if (typeof module !== 'undefined') module.exports = { classify, keepHeaders, hostBlocked, naverPlayback, pickNaver };

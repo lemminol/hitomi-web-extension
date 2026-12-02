@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { classify, keepHeaders, hostBlocked } = require('../detect.js');
+const { classify, keepHeaders, hostBlocked, naverPlayback, pickNaver } = require('../detect.js');
 const { pickVariant, planMedia } = require('../hlsplan.js');
 
 const response = (url, headers, statusCode = 200) => ({ url, statusCode, responseHeaders: Object.entries(headers).map(([name, value]) => ({ name, value })) });
@@ -48,4 +48,30 @@ test('media playlist becomes local file names only', () => {
   assert.deepEqual(ranged.files.map((f) => f.name), ['ai0.mp4', 'as0.m4s'], 'one address, fetched once');
   assert.throws(() => planMedia('#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://x"\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST', 'https://cdn.x/a.m3u8', 'v'), /DRM/);
   assert.throws(() => planMedia('#EXTM3U\n#EXTINF:4,\na.ts', 'https://cdn.x/a.m3u8', 'v'), /생방송/);
+});
+
+test('naver player: the playback document gives the highest quality, whatever it is called', () => {
+  assert.equal(naverPlayback('https://apis.naver.com/neonplayer/vodplay/v3/playback/2563A579666F4295?key=K&sid=5'), true);
+  assert.equal(naverPlayback('https://apis.naver.com/rmcnmv/rmcnmv/PlayCount.json?vid=1'), false);
+  assert.equal(naverPlayback('https://evil.example/neonplayer/vodplay/v3/playback/2563A579'), false);
+  const rep = (id, w, h, bw, inner, extra = '') => `<Representation id="${id}" bandwidth="${bw}" width="${w}" height="${h}" frameRate="30" codecs="avc1"${extra}><nvod:Label kind="resolution">${h}</nvod:Label>${inner}</Representation>`;
+  const pd = (name) => `<BaseURL>https://b01-kr-naver-vod.pstatic.net/cafe/VID/pd/1/${name}.mp4?_lsu_sa_=TOKEN&amp;ratio=280</BaseURL>`;
+  const hls = (id) => ` nvod:m3u="https://b01-kr-naver-vod.pstatic.net/cafe/hls/${id}.m3u8?_lsu_sa_=TOKEN"`;
+  const segments = '<BaseURL>https://b01-kr-naver-vod.pstatic.net/cafe/hls/</BaseURL><SegmentTemplate media="$RepresentationID$-$Number%06d$.ts?_lsu_sa_=TOKEN" startNumber="0"/>';
+  const doc = (mp4, lists) => `<?xml version="1.0"?><MPD mediaPresentationDuration="PT3M18.891S"><Period><AdaptationSet maxHeight="720" mimeType="video/mp4">${mp4}</AdaptationSet>`
+    + `<AdaptationSet mimeType="video/mp2t" nvod:m3u="https://b01-kr-naver-vod.pstatic.net/cafe/hls/master.m3u8?_lsu_sa_=TOKEN">${lists}</AdaptationSet></Period></MPD>`;
+  // What the cafe returned: 480p, 720p and 270p, each as one mp4 and as HLS. The mp4 of the tallest wins.
+  const seen = pickNaver(doc(rep('PD_480P_01', 854, 480, 470000, pd('a')) + rep('PD_720P_01', 1280, 720, 599000, pd('b')) + rep('PD_270P_01', 480, 270, 268000, pd('c')),
+    rep('u1', 854, 480, 470000, segments, hls('u1')) + rep('u2', 1280, 720, 599000, segments, hls('u2'))));
+  assert.deepEqual(seen, { kind: 'file', url: 'https://b01-kr-naver-vod.pstatic.net/cafe/VID/pd/1/b.mp4?_lsu_sa_=TOKEN&ratio=280', height: 720, width: 1280, bandwidth: 599000, seconds: 199 });
+  // A quality nobody listed here by name (4K), and one that exists only as HLS: still the tallest.
+  assert.equal(pickNaver(doc(rep('PD_1080P_01', 1920, 1080, 3000000, pd('f')) + rep('PD_2160P_01', 3840, 2160, 9000000, pd('k')) + rep('PD_720P_01', 1280, 720, 599000, pd('b')), '')).height, 2160);
+  const onlyList = pickNaver(doc(rep('PD_720P_01', 1280, 720, 599000, pd('b')), rep('u9', 1920, 1080, 3000000, segments, hls('u9'))));
+  assert.deepEqual([onlyList.kind, onlyList.height, onlyList.url], ['hls', 1080, 'https://b01-kr-naver-vod.pstatic.net/cafe/hls/u9.m3u8?_lsu_sa_=TOKEN']);
+  assert.equal(pickNaver(doc(rep('a', 1280, 720, 500000, pd('lo')) + rep('b', 1280, 720, 900000, pd('hi')), '')).url.includes('/hi.mp4'), true, 'same size: the higher bitrate');
+  // The same content as JSON, and things that are not a playback document.
+  const json = JSON.stringify({ period: [{ adaptationSet: [{ representation: [{ width: 854, height: 480, bandwidth: 1, baseURL: [{ value: 'https://v.pstatic.net/a.mp4?t=1' }] },
+    { width: 1920, height: 1080, bandwidth: 2, baseURL: [{ value: 'https://v.pstatic.net/b.mp4?t=1' }], otherAttributes: { m3u: 'https://v.pstatic.net/b.m3u8' } }] }] }] });
+  assert.deepEqual([pickNaver(json).height, pickNaver(json).url], [1080, 'https://v.pstatic.net/b.mp4?t=1']);
+  for (const junk of ['', '<html>로그인</html>', '{"error":1}', '{broken', doc('', ''), doc(rep('x', 1280, 720, 1, '<BaseURL>javascript:alert(1)//.mp4</BaseURL>'), '')]) assert.equal(pickNaver(junk), null);
 });

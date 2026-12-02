@@ -18,7 +18,7 @@ $('options').addEventListener('click', (e) => { e.preventDefault(); chrome.runti
     const host = new URL(item.url).hostname;
     box.innerHTML = '<div class="name"></div><div class="meta"></div><div class="row"><button class="primary">서버에 저장</button><button>주소 복사</button><button>이 사이트 감지 안 함</button></div><div class="note" role="status"></div>';
     box.querySelector('.name').textContent = item.kind === 'hls' ? (item.title || item.name) : (item.name || item.title);
-    box.querySelector('.meta').textContent = [item.kind === 'hls' ? 'HLS(조각을 모아 mp4로 저장)' : (item.type || '파일'), size(item.size), host].filter(Boolean).join(' · ');
+    box.querySelector('.meta').textContent = [item.kind === 'hls' ? (item.key ? item.type + ' · ' : '') + 'HLS(조각을 모아 mp4로 저장)' : (item.type || '파일'), size(item.size), host].filter(Boolean).join(' · ');
     const [save, copy, block] = box.querySelectorAll('button'); const note = box.querySelector('.note');
     const say = (text, bad) => { note.textContent = text; note.className = 'note ' + (bad ? 'bad' : 'ok'); };
     save.addEventListener('click', async () => {

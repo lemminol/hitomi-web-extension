@@ -96,6 +96,7 @@ chrome.webRequest.onResponseStarted.addListener(async (d) => {
   const sent = requestHeaders.get(d.requestId);   // 기다리기 전에 꺼낸다: 응답이 끝나면 지워진다
   const settings = await detection();
   if (!settings.on) return;
+  if (naverPlayback(d.url) && d.statusCode === 200) { naverVideo(d, sent, settings).catch(() => {}); return; }
   const found = classify(d, settings.minBytes);
   if (!found || hostBlocked(d.url, settings.blocked) || hostBlocked(d.initiator || d.documentUrl || d.originUrl || '', settings.blocked)) return;
   let tab = null;
@@ -104,13 +105,43 @@ chrome.webRequest.onResponseStarted.addListener(async (d) => {
   await remember(d.tabId, { ...found, url: d.url, headers: keepHeaders(sent), page: tab.url || '', title: tab.title || '', at: Date.now() });
 }, WATCHED, withExtra(['responseHeaders']));
 
+/**
+ * 네이버 플레이어의 재생 정보를 같은 주소로 한 번 더 받아(응답 본문은 관찰만으로는 읽을 수 없다) 가장 높은 화질을 목록에 올린다.
+ * 페이지가 보낸 Referer · Origin · Cookie 를 그대로 붙인다. 규칙은 이 주소에만 걸고 받자마자 지운다.
+ */
+const NAVER_RULE = 900;
+async function naverVideo(d, sent, settings) {
+  let tab = null;
+  try { tab = await chrome.tabs.get(d.tabId); } catch { return; }
+  if (hostBlocked(tab.url || '', settings.blocked)) return;
+  const find = (name) => (sent || []).find((h) => h.name.toLowerCase() === name)?.value;
+  const requestHeaders = [['Referer', find('referer') || tab.url], ['Origin', find('origin')], ['Cookie', find('cookie')]]
+    .filter(([, value]) => value).map(([header, value]) => ({ header, operation: 'set', value }));
+  let text = '';
+  try {
+    if (requestHeaders.length) await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [NAVER_RULE], addRules: [{ id: NAVER_RULE, priority: 1,
+      action: { type: 'modifyHeaders', requestHeaders }, condition: { urlFilter: '|' + d.url.split('?')[0], resourceTypes: ['xmlhttprequest'] } }] });
+    const r = await fetch(d.url, { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(15000) });
+    if (r.ok) text = await r.text();
+  } finally { await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [NAVER_RULE] }).catch(() => {}); }
+  const best = pickNaver(text);
+  if (!best) return;
+  const title = (tab.title || '네이버 영상').replace(/\s*[:|-]\s*네이버\s*(카페|블로그|TV)\s*$/, '').replace(/[\\/:*?"<>|]/g, ' ').trim().slice(0, 120) || '네이버 영상';
+  const length = best.seconds ? ` · ${Math.floor(best.seconds / 60)}분 ${best.seconds % 60}초` : '';
+  // 영상 서버는 쿠키 없이 주소의 인증 값으로 준다: 네이버 로그인 쿠키는 서버로 보내지 않는다.
+  const headers = keepHeaders((sent || []).filter((h) => h.name.toLowerCase() !== 'cookie'));
+  await remember(d.tabId, { kind: best.kind, name: `${title} ${best.height}p.mp4`, size: 0, type: `네이버 ${best.height}p${length}`, url: best.url, headers,
+    page: tab.url || '', title: `${title} ${best.height}p`, at: Date.now(), key: 'naver:' + new URL(d.url).pathname.split('/').pop() });
+}
+
 // 탭 목록은 세션 저장소에 둔다: 서비스 워커가 잠들었다 깨어도 남고, 브라우저를 닫으면 사라진다.
 let writing = Promise.resolve();
 function remember(tabId, item) {
   writing = writing.then(async () => {
     const key = 'tab:' + tabId;
-    const list = (await chrome.storage.session.get(key))[key] || [];
+    let list = (await chrome.storage.session.get(key))[key] || [];
     if (list.some((old) => old.url === item.url)) return;
+    if (item.key) list = list.filter((old) => old.key !== item.key);   // 같은 영상을 다시 재생하면 새 주소(새 인증 값)로 바꾼다
     list.push(item);
     await chrome.storage.session.set({ [key]: list.slice(-PER_TAB) });
     badge(tabId, Math.min(list.length, PER_TAB));
