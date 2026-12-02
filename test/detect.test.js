@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { classify, keepHeaders, hostBlocked, naverPlayback, pickNaver, naverSegmentList, scanResources } = require('../detect.js');
+const { classify, keepHeaders, hostBlocked, naverPlayback, pickNaver, naverSegmentList, naverSegmentUrl, scanResources } = require('../detect.js');
 const { pickVariant, planMedia } = require('../hlsplan.js');
 
 const response = (url, headers, statusCode = 200) => ({ url, statusCode, responseHeaders: Object.entries(headers).map(([name, value]) => ({ name, value })) });
@@ -94,4 +94,13 @@ test('what a page loaded: the quality playing now, the playback document, other 
   assert.equal(found.playback, 'https://apis.naver.com/neonplayer/vodplay/v3/playback/2563A579?key=K');
   assert.deepEqual(found.media, [{ kind: 'file', url: 'https://cdn.x/ad/intro.mp4?x=1', name: 'intro.mp4' }, { kind: 'hls', url: 'https://cdn.x/live/master.m3u8', name: 'master.m3u8' }]);
   assert.deepEqual(scanResources([]), { playing: null, playback: '', media: [] });
+});
+
+test('naver player: segments by number when the playlist does not open', () => {
+  const piece = 'https://b01-kr-naver-vod.pstatic.net/cafe/a/hls/f65ff262-ee0b-11f1-a791-80615f0bce9c-000017.ts?_lsu_sa_=TOKEN';
+  const list = naverSegmentList(piece).url;
+  assert.equal(naverSegmentUrl(list, 17), piece, 'the way back from the playlist address');
+  assert.equal(naverSegmentUrl(list, 0), piece.replace('000017', '000000'));
+  assert.equal(naverSegmentUrl(list, 123456).includes('-123456.ts?_lsu_sa_=TOKEN'), true);
+  for (const bad of [[list, -1], [list, 1.5], [list, 1000000], ['https://cdn.example/hls/f65ff262-ee0b-11f1-a791-80615f0bce9c.m3u8', 0], [piece, 0], ['x', 0]]) assert.equal(naverSegmentUrl(...bad), null);
 });

@@ -136,4 +136,11 @@ function scanResources(names) {
   return { playing, playback, media: media.slice(-10) };
 }
 
-if (typeof module !== 'undefined') module.exports = { classify, keepHeaders, hostBlocked, naverPlayback, pickNaver, naverSegmentList, scanResources };
+/** naverSegmentList 가 만든 재생 목록 주소 → 그 화질의 n번째 조각 주소(재생 목록이 열리지 않을 때 조각을 차례로 받는다). 아니면 null. */
+function naverSegmentUrl(listUrl, index) {
+  let u; try { u = new URL(listUrl); } catch { return null; }
+  if (!/(^|[.-])naver-vod\.(pstatic\.net|akamaized\.net)$/.test(u.hostname) || !/\/hls\/[0-9a-f-]{20,}\.m3u8$/i.test(u.pathname) || !Number.isInteger(index) || index < 0 || index > 999999) return null;
+  return u.origin + u.pathname.replace(/\.m3u8$/i, '-' + String(index).padStart(6, '0') + '.ts') + u.search;
+}
+
+if (typeof module !== 'undefined') module.exports = { classify, keepHeaders, hostBlocked, naverPlayback, pickNaver, naverSegmentList, naverSegmentUrl, scanResources };
