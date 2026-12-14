@@ -15,7 +15,7 @@ async function session(fresh) {
   server = r.server; csrf = r.csrf;
 }
 
-/** 서버 호출. 연결 실패 · 429 · 5xx 는 기다렸다 다시, 401 은 다시 로그인. 409 는 그대로 돌려준다(이어 올릴 위치). */
+/** 서버 호출. 연결 실패 · 429 · 5xx 는 기다렸다 다시, 401 · 403(쿠키와 CSRF 값이 어긋남)은 다시 로그인. 409 는 그대로 돌려준다(이어 올릴 위치). */
 async function api(path, body, raw) {
   for (let attempt = 0; ; attempt++) {
     let r;
@@ -23,7 +23,7 @@ async function api(path, body, raw) {
       r = await fetch(server + path, { method: 'POST', credentials: 'include', body: raw ?? JSON.stringify(body),
         headers: { 'Content-Type': raw ? 'application/octet-stream' : 'application/json', 'X-CSRF-Token': csrf } });
     } catch (e) { if (attempt >= 8) throw new Error('서버에 연결하지 못했습니다.'); await sleep(1500 * (attempt + 1)); continue; }
-    if (r.status === 401 && attempt < 2) { await session(true); continue; }
+    if ((r.status === 401 || r.status === 403) && attempt < 2) { await session(true); continue; }
     if ([429, 502, 503, 504].includes(r.status) && attempt < 8) { await sleep(1500 * (attempt + 1)); continue; }
     let data = null; try { data = await r.json(); } catch { /* 본문 없음 */ }
     if (!r.ok && r.status !== 409) throw new Error(data?.error || `서버 오류 HTTP ${r.status}`);

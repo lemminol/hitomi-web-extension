@@ -10,6 +10,9 @@ const MENUS = { link: '링크 주소 Hitomi Web에 등록', page: '이 페이지
 const RETRYABLE = new Set(['failed', 'partial', 'paused', 'removed']);
 const PENDING_ALARM = 'pending';   // 서버가 응답하지 않아 보관한 주소를 1분마다 다시 보내 본다
 let csrf = '';
+let signingIn = null;      // 진행 중인 로그인 { key, promise }. 동시에 온 요청은 이 결과를 같이 쓴다
+let loginFailed = null;    // 서버(또는 프록시)가 로그인을 거절한 기록 { key, at, error }
+const LOGIN_REST = 60000;  // 거절당한 뒤 자동 로그인을 쉬는 시간
 if (typeof importScripts === 'function') importScripts('detect.js');   // Chromium 서비스 워커. Firefox 는 manifest 의 scripts 로 먼저 읽힌다.
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -235,8 +238,9 @@ async function watchMedia() {
 
 async function status(s, id, retry = true) {
   if (!csrf) await login(s);
+  const used = csrf;
   const r = await fetch(s.server + '/api/extensions/media?id=' + id, { credentials: 'include', signal: AbortSignal.timeout(20000) });
-  if (r.status === 401 && retry) { csrf = ''; return status(s, id, false); }
+  if (r.status === 401 && retry) { if (csrf === used) csrf = ''; return status(s, id, false); }
   return json(r);
 }
 
@@ -289,7 +293,7 @@ chrome.runtime.onMessage.addListener((message, _sender, reply) => {
   }
   if (message?.type === 'test') {
     (async () => {
-      try { csrf = ''; const body = await login(message.settings); reply({ ok: true, version: body.version || '' }); }
+      try { csrf = ''; const body = await login(message.settings, true); reply({ ok: true, version: body.version || '' }); }
       catch (e) { reply({ ok: false, error: e.message }); }
     })();
     return true;
@@ -355,7 +359,25 @@ async function reach(url, options) {
   }
 }
 
-async function login(s) {
+/**
+ * 로그인은 한 번에 하나만. 서버는 로그인할 때마다 세션 쿠키와 CSRF 값을 새 짝으로 주므로, 동시에 두 번 하면
+ * 브라우저에 남은 쿠키와 여기 남은 CSRF 값이 서로 다른 로그인의 것이 될 수 있다 (그 뒤 모든 POST 가 403).
+ * 거절당한 뒤에는 1분 쉰다: 프록시가 이 IP 를 막은 동안 페이지마다 로그인을 두드리면 차단만 길어진다.
+ * asked: 사용자가 직접 누른 '연결 확인'은 쉬지 않고 바로 해 본다.
+ */
+function login(s, asked = false) {
+  const key = [s.server, s.user, s.password].join('\n');
+  if (signingIn?.key === key) return signingIn.promise;
+  if (!asked && loginFailed?.key === key && Date.now() - loginFailed.at < LOGIN_REST) return Promise.reject(loginFailed.error);
+  const promise = signIn(s).then((body) => { loginFailed = null; return body; }, (error) => {
+    if (error?.status) loginFailed = { key, at: Date.now(), error };   // 연결 자체가 안 된 경우(status 없음)는 쉬지 않는다
+    throw error;
+  }).finally(() => { if (signingIn?.promise === promise) signingIn = null; });
+  signingIn = { key, promise };
+  return promise;
+}
+
+async function signIn(s) {
   const r = await reach(s.server + '/api/login', { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ user: s.user, password: s.password }) });
   const body = await json(r);
@@ -367,16 +389,20 @@ async function login(s) {
 
 async function call(s, path, body, retry = true) {
   if (!csrf) await login(s);
+  const used = csrf;
   const r = await reach(s.server + path, { method: 'POST', credentials: 'include', timeout: 60000,
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify(body) });
-  if (r.status === 401 && retry) { csrf = ''; return call(s, path, body, false); }   // 세션 만료: 한 번 다시 로그인
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': used }, body: JSON.stringify(body) });
+  // 401 은 세션 만료. 403 은 쿠키와 CSRF 값이 어긋난 경우다 (같은 브라우저의 웹 화면에서 로그인하면 쿠키가 바뀐다).
+  // 둘 다 한 번 다시 로그인한다. 그사이 다른 요청이 이미 다시 로그인했으면 그 값을 그대로 쓴다.
+  if ((r.status === 401 || r.status === 403) && retry) { if (csrf === used) csrf = ''; return call(s, path, body, false); }
   return json(r);
 }
 
 async function json(r) {
   const text = await r.text(); let data = null;
   try { data = JSON.parse(text); } catch { /* HTML 오류 페이지 등 */ }
-  if (!r.ok) throw Object.assign(new Error(data?.error || `서버 오류 HTTP ${r.status}`), { status: r.status });
+  // 서버는 오류를 JSON 으로 준다. JSON 이 아닌 403 은 서버 앞의 프록시(WAF · 차단 IP)가 대신 답한 것이다.
+  if (!r.ok) throw Object.assign(new Error(data?.error || (r.status === 403 ? '서버 앞의 프록시가 요청을 막았습니다 (HTTP 403). 프록시의 차단 IP 목록과 WAF 기록을 확인하세요.' : `서버 오류 HTTP ${r.status}`)), { status: r.status });
   return data;
 }
 
