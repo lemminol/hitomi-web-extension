@@ -9,6 +9,8 @@ const COOKIE_SITES = {
 const MENUS = { link: '링크 주소 Hitomi Web에 등록', page: '이 페이지 Hitomi Web에 등록', selection: '선택한 글의 주소 Hitomi Web에 등록' };
 const RETRYABLE = new Set(['failed', 'partial', 'paused', 'removed']);
 const PENDING_ALARM = 'pending';   // 서버가 응답하지 않아 보관한 주소를 1분마다 다시 보내 본다
+const PENDING_BATCH = 50;          // 보관 주소를 한 번에 보내는 수
+let flushing = null;               // 진행 중인 보관분 전송. 알람 · 브라우저 시작 · 새 등록이 모두 부르므로 한 번에 하나만
 let csrf = '';
 let signingIn = null;      // 진행 중인 로그인 { key, promise }. 동시에 온 요청은 이 결과를 같이 쓴다
 let loginFailed = null;    // 서버(또는 프록시)가 로그인을 거절한 기록 { key, at, error }
@@ -35,21 +37,60 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
 chrome.alarms.onAlarm.addListener((alarm) => { if (alarm.name === PENDING_ALARM) flushPending(); if (alarm.name === MEDIA_ALARM) watchMedia(); });
 chrome.runtime.onStartup.addListener(flushPending);
 
-/** 보관 주소를 보낸다. 서버가 여전히 응답하지 않으면 그대로 두고, 거부하면 버린다(영영 남지 않도록). */
-async function flushPending() {
+function flushPending() {
+  return flushing ||= sendPending().finally(() => { flushing = null; });
+}
+
+/**
+ * 보관 주소를 50개씩 보낸다 (1.3.4). 서버가 답한 주소는 바로 보관함에서 빼므로 수가 줄어드는 것이 보이고, 중간에 끊겨도
+ * 처음부터 다시 보내지 않는다. 서버가 받지 않는 주소(400)만 버린다. 응답이 없거나 로그인이 안 되면 아무것도 버리지 않고
+ * 다음 알람에 이어서 보낸다. 전에는 한 번에 전부 보냈고, 하나라도 거절되면 전부 버렸다.
+ * skip_listed (서버 1.63.0+): 먼저 보낸 요청이 답 없이 늦게 처리됐어도 같은 주소가 두 번 등록되지 않는다.
+ */
+async function sendPending() {
   const { pending = [] } = await chrome.storage.local.get('pending');
   if (!pending.length) return chrome.alarms.clear(PENDING_ALARM);
+  chrome.alarms.create(PENDING_ALARM, { periodInMinutes: 1 });   // Firefox 는 브라우저를 닫으면 알람을 잊는다: 남은 것이 있으면 다시 건다
+  let added = 0, done = 0, reason = '', stopped = null; const refused = [];
   try {
-    const [title, text] = await register(pending);
-    await chrome.storage.local.set({ pending: [] });
-    chrome.alarms.clear(PENDING_ALARM);
-    notify(title, `기다리던 주소 — ${text}`);
-  } catch (e) {
-    if (unreachable(e)) return;   // 다음 알람에 다시
-    await chrome.storage.local.set({ pending: [] });
-    chrome.alarms.clear(PENDING_ALARM);
-    notify('기다리던 주소 등록 실패', e.message);
-  }
+    const s = await settings();
+    for (let i = 0; i < pending.length; i += PENDING_BATCH) {
+      const kept = (await chrome.storage.local.get('pending')).pending || [];   // 그사이 설정에서 '지우기'로 비운 것은 보내지 않는다
+      const batch = pending.slice(i, i + PENDING_BATCH).filter((u) => kept.includes(u)), answered = [];
+      if (!batch.length) continue;
+      const send = async (urls) => {
+        try {
+          const { ids } = await call(s, '/api/jobs', { urls: urls.join('\n'), engine: 'auto', quality: 'best', playlist: false, skip_listed: true });
+          added += ids.length; answered.push(...urls);
+        } catch (e) {
+          if (e?.status !== 400) throw e;
+          if (urls.length === 1) { refused.push(urls[0]); reason = e.message; answered.push(urls[0]); return; }
+          for (const url of urls) await send([url]);   // 묶음에 잘못된 주소가 하나 있으면 서버는 하나도 받지 않는다: 하나씩 보낸다
+        }
+      };
+      try {
+        const known = (await call(s, '/api/jobs/known', { urls: batch })).known.filter((k) => !RETRYABLE.has(k.status)).map((k) => k.input);
+        answered.push(...batch.filter((u) => known.includes(u)));
+        const fresh = batch.filter((u) => !known.includes(u));
+        if (fresh.length) await send(fresh);
+      } finally {
+        // 답을 받은 주소만 뺀다. 그사이 새로 보관된 주소는 남는다.
+        const now = (await chrome.storage.local.get('pending')).pending || [];
+        await chrome.storage.local.set({ pending: now.filter((u) => !answered.includes(u)) });
+        done += answered.length;
+      }
+    }
+  } catch (e) { stopped = e; }
+  const left = ((await chrome.storage.local.get('pending')).pending || []).length;
+  if (!left) chrome.alarms.clear(PENDING_ALARM);
+  const listed = done - added - refused.length;
+  if (done) notify(refused.length ? '기다리던 주소 등록 결과' : 'Hitomi Web에 등록됨', `기다리던 주소 — ${added}개 등록` + (listed ? ` · ${listed}개는 이미 있음` : '')
+    + (refused.length ? ` · 서버가 받지 않는 주소 ${refused.length}개는 뺌 (${refused[0]} · ${reason})` : '') + (left ? ` · 남은 ${left}개는 이어서 보냄` : ''));
+  // 서버가 답은 하는데 받지 못하는 경우(로그인 실패 등): 1분마다 같은 알림이 뜨지 않게, 사유가 바뀔 때만 알린다.
+  const trouble = stopped && !unreachable(stopped) ? stopped.message : '';
+  const { pendingTrouble = '' } = await chrome.storage.local.get('pendingTrouble');
+  if (trouble !== pendingTrouble) await chrome.storage.local.set({ pendingTrouble: trouble });
+  if (trouble && trouble !== pendingTrouble) notify('기다리던 주소를 아직 보내지 못했습니다', `${trouble} · 주소 ${left}개는 그대로 보관합니다.`);
 }
 
 async function defer(urls) {

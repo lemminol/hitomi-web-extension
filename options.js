@@ -32,7 +32,7 @@ async function save() {
 }
 
 $('clear').addEventListener('click', async () => {
-  await chrome.storage.local.remove(['server', 'user', 'password', 'pending', 'media']);   // 영상 감지 설정은 남긴다
+  await chrome.storage.local.remove(['server', 'user', 'password', 'pending', 'pendingTrouble', 'media']);   // 영상 감지 설정은 남긴다
   for (const id of ['server', 'user', 'password']) $(id).value = '';
   show('지웠습니다.');
 });
